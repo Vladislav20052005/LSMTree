@@ -2,16 +2,17 @@ package main
 
 import (
 	"iter"
+	"sync"
 )
 
 type node struct {
-	leaf       bool
-	keyNum     int
-	keys       []string
-	values     [][]byte
-	c          []*node
-	neightbour *node
-	parent     *node
+	leaf      bool
+	keyNum    int
+	keys      []string
+	values    [][]byte
+	c         []*node
+	neighbour *node
+	parent    *node
 }
 
 func createNode(maxSize int, leaf bool) *node {
@@ -26,35 +27,32 @@ func createNode(maxSize int, leaf bool) *node {
 	}
 }
 
-func (tree *node) find(key string) *node {
-	return nil
-}
-
 type BPlusTree struct {
 	t    int
 	root *node
 	size int
+
+	mu sync.RWMutex
 }
 
 func CreateBPlusTree(t int) *BPlusTree {
-	return &BPlusTree{t, createNode(2*t, true), 0}
+	return &BPlusTree{t, createNode(2*t, true), 0, sync.RWMutex{}}
 }
 
 func (tree *BPlusTree) findLeaf(key string) (*node, int, bool) {
 	currNode := tree.root
 	for !currNode.leaf {
-		found := false
-		for i := 0; i < currNode.keyNum; i++ {
+		var nextNode *node
+
+		for i := 0; i <= currNode.keyNum; i++ {
 			currKey := currNode.keys[i]
-			if key < currKey {
-				currNode = currNode.c[i]
-				found = true
+
+			if key < currKey || i == currNode.keyNum {
+				nextNode = currNode.c[i]
 				break
 			}
 		}
-		if !found {
-			currNode = currNode.c[currNode.keyNum]
-		}
+		currNode = nextNode
 	}
 	for i := 0; i < currNode.keyNum; i++ {
 		currKey := currNode.keys[i]
@@ -69,6 +67,9 @@ func (tree *BPlusTree) findLeaf(key string) (*node, int, bool) {
 }
 
 func (tree *BPlusTree) Find(key string) []byte {
+	tree.mu.RLock()
+	defer tree.mu.RUnlock()
+
 	leaf, index, exact := tree.findLeaf(key)
 	if exact {
 		return leaf.values[index]
@@ -77,6 +78,8 @@ func (tree *BPlusTree) Find(key string) []byte {
 }
 
 func (tree *BPlusTree) Insert(key string, value []byte) bool {
+	tree.mu.Lock()
+	defer tree.mu.Unlock()
 	leaf, index, exact := tree.findLeaf(key)
 	if exact {
 		leaf.values[index] = value
@@ -100,33 +103,42 @@ func (tree *BPlusTree) Insert(key string, value []byte) bool {
 }
 
 func (tree *BPlusTree) split(currNode *node) {
-	newNode := createNode(2*tree.t, false)
+	t := tree.t
 
-	newNode.neightbour = currNode.neightbour
-	currNode.neightbour = newNode
+	newNode := createNode(2*t, currNode.leaf)
+	newNode.parent = currNode.parent
 
-	midKey := currNode.keys[tree.t]
-	newNode.keyNum = tree.t - 1
-	currNode.keyNum = tree.t
-	for i := 0; i < newNode.keyNum; i++ {
-		newNode.keys[i] = currNode.keys[i+tree.t+1]
-		newNode.values[i] = currNode.values[i+tree.t+1]
-		newNode.c[i] = currNode.c[i+tree.t+1]
-	}
-	newNode.c[newNode.keyNum] = currNode.c[2*tree.t]
+	var midKey string
 
 	if currNode.leaf {
-		newNode.keyNum++
-		newNode.leaf = true
+		newNode.neighbour = currNode.neighbour
+		currNode.neighbour = newNode
 
-		for i := newNode.keyNum; i >= 1; i-- {
-			newNode.keys[i] = newNode.keys[i-1]
-			newNode.values[i] = newNode.values[i-1]
+		newNode.keyNum = t
+		currNode.keyNum = t
+		for i := 0; i < t; i++ {
+			newNode.keys[i] = currNode.keys[i+t]
+			newNode.values[i] = currNode.values[i+t]
 		}
-		newNode.keys[0] = currNode.keys[tree.t]
-		newNode.values[0] = currNode.values[tree.t]
-	}
+		midKey = newNode.keys[0]
 
+	} else {
+		newNode.keyNum = t - 1
+		currNode.keyNum = t
+		midKey = currNode.keys[t]
+
+		for i := 0; i < t-1; i++ {
+			newNode.keys[i] = currNode.keys[i+t+1]
+		}
+
+		for i := 0; i < t; i++ {
+			newNode.c[i] = currNode.c[i+t+1]
+			if newNode.c[i] != nil {
+				newNode.c[i].parent = newNode
+			}
+		}
+
+	}
 	if currNode == tree.root {
 		tree.root = createNode(2*tree.t, false)
 		tree.root.keys[0] = midKey
@@ -140,7 +152,7 @@ func (tree *BPlusTree) split(currNode *node) {
 		parent := currNode.parent
 
 		pos := 0
-		for pos < parent.keyNum && parent.keys[pos] < midKey {
+		for (pos < parent.keyNum) && (parent.keys[pos] < midKey) {
 			pos++
 		}
 		for i := parent.keyNum; i >= pos+1; i-- {
@@ -156,26 +168,29 @@ func (tree *BPlusTree) split(currNode *node) {
 		if parent.keyNum == 2*tree.t {
 			tree.split(parent)
 		}
+
 	}
 }
 
 func (tree *BPlusTree) FindRange(key1, key2 string) (keys []string, values [][]byte) {
+	tree.mu.RLock()
+	defer tree.mu.RUnlock()
 	keys, values = []string{}, [][]byte{}
 	leaf, index, _ := tree.findLeaf(key1)
 	currNode := leaf
-	for ; ; currNode = currNode.neightbour {
+	for ; ; currNode = currNode.neighbour {
 		i := 0
 		if currNode == leaf {
 			i = index
 		}
 		for ; i < currNode.keyNum; i++ {
-			if currNode.keys[i] >= key2 {
+			if key2 <= currNode.keys[i] {
 				return
 			}
 			keys = append(keys, currNode.keys[i])
 			values = append(values, currNode.values[i])
 		}
-		if currNode.neightbour == nil {
+		if currNode.neighbour == nil {
 			return
 		}
 	}
@@ -183,16 +198,18 @@ func (tree *BPlusTree) FindRange(key1, key2 string) (keys []string, values [][]b
 
 func (tree *BPlusTree) All() iter.Seq2[string, []byte] {
 	return func(yield func(string, []byte) bool) {
+		tree.mu.RLock()
+		defer tree.mu.RUnlock()
 		currNode := tree.root
 		for ; !currNode.leaf; currNode = currNode.c[0] {
 		}
-		for ; ; currNode = currNode.neightbour {
+		for ; ; currNode = currNode.neighbour {
 			for i := 0; i < currNode.keyNum; i++ {
 				if !yield(currNode.keys[i], currNode.values[i]) {
 					return
 				}
 			}
-			if currNode.neightbour == nil {
+			if currNode.neighbour == nil {
 				break
 			}
 		}
@@ -200,5 +217,7 @@ func (tree *BPlusTree) All() iter.Seq2[string, []byte] {
 }
 
 func (tree *BPlusTree) Size() int {
+	tree.mu.RLock()
+	defer tree.mu.RUnlock()
 	return tree.size
 }

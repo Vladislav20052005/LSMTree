@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"iter"
 	"log"
+	"sync"
 )
 
 type component interface {
@@ -18,9 +19,14 @@ type memComponent interface {
 	component
 }
 
+// RAM usage for i-th component <= (maxBlockSize + (maxKeySize+8) * ((maxComponentSize * r**i) / maxBlockSize))
+
 type LSMTree struct {
-	c0 memComponent
-	c  []component
+	cmem  memComponent
+	cdisk []component
+	mus   []sync.RWMutex
+
+	versions []int
 
 	maxBlockSize     int64
 	maxKeySize       int64
@@ -28,30 +34,53 @@ type LSMTree struct {
 	r                int
 	bPlusTreeWidth   int
 
-	ctr int
+	bfSize int
+	bfNum  int
 }
 
-func CreateLSMTree(componentNum int, maxBlockSize, maxKeySize int64, maxComponentSize, r int, bPlusTreeWidth int) *LSMTree {
-	c := make([]component, componentNum-1)
-	for i := range c {
-		c[i] = *CreateSSTable(CreateBPlusTree(1), CreateBPlusTree(1), fmt.Sprintf("C%d", i+1), maxBlockSize)
+func CreateLSMTree(
+	componentNum int,
+	maxBlockSize,
+	maxKeySize int64,
+	maxComponentSize,
+	r int,
+	bPlusTreeWidth int,
+
+	bfSize int,
+	bfNum int,
+
+) *LSMTree {
+	cdisk := make([]component, componentNum-1)
+	versions := make([]int, componentNum-1)
+	for i := range cdisk {
+		cdisk[i] = CreateSSTable(CreateBPlusTree(1), CreateBPlusTree(1), fmt.Sprintf("C%d-v0", i+1), maxBlockSize, CreateBlumFilter(bfSize, bfNum))
+		versions[i] = 1
 	}
 	return &LSMTree{
 		CreateBPlusTree(bPlusTreeWidth),
-		c, maxBlockSize,
+		cdisk,
+		make([]sync.RWMutex, componentNum),
+		versions,
+		maxBlockSize,
 		maxKeySize,
 		maxComponentSize,
 		r,
 		bPlusTreeWidth,
-		0,
+		bfSize,
+		bfNum,
 	}
 }
 
 func (tree *LSMTree) Find(key string) []byte {
-	if value := tree.c0.Find(key); value != nil {
+	tree.mus[0].RLock()
+	if value := tree.cmem.Find(key); value != nil {
+		tree.mus[0].RUnlock()
 		return unMark(value)
 	}
-	for _, comp := range tree.c {
+	tree.mus[0].RUnlock()
+	for i, comp := range tree.cdisk {
+		tree.mus[i+1].RLock()
+		defer tree.mus[i+1].RUnlock()
 		if value := comp.Find(key); value != nil {
 			return unMark(value)
 		}
@@ -62,13 +91,17 @@ func (tree *LSMTree) Find(key string) []byte {
 func (tree *LSMTree) FindRange(key1, key2 string) (keys []string, values [][]byte) {
 	keys, values = []string{}, [][]byte{}
 	bpt := CreateBPlusTree(100)
-	for i := len(tree.c) - 1; i >= 0; i-- {
-		ks, vs := tree.c[i].FindRange(key1, key2)
+	for i := len(tree.cdisk) - 1; i >= 0; i-- {
+		tree.mus[i+1].RLock()
+		ks, vs := tree.cdisk[i].FindRange(key1, key2)
+		tree.mus[i+1].RUnlock()
 		for j := 0; j < len(ks); j++ {
 			bpt.Insert(ks[j], vs[j])
 		}
 	}
-	ks, vs := tree.c0.FindRange(key1, key2)
+	tree.mus[0].RLock()
+	ks, vs := tree.cmem.FindRange(key1, key2)
+	tree.mus[0].RUnlock()
 	for j := 0; j < len(ks); j++ {
 		bpt.Insert(ks[j], vs[j])
 	}
@@ -87,22 +120,36 @@ func (tree *LSMTree) FindRange(key1, key2 string) (keys []string, values [][]byt
 func (tree *LSMTree) insertDelete(key string, markedValue []byte) {
 	if int64(len([]byte(key))) > tree.maxKeySize {
 		log.Fatal("Key is too big")
-		return
 	}
-	tree.c0.Insert(key, markedValue)
+	tree.mus[0].Lock()
+	tree.mus[1].Lock()
+	tree.cmem.Insert(key, markedValue)
 	msize := tree.maxComponentSize
-	if tree.c0.Size() >= msize { // overflow
-		tree.c[0] = CreateSSTable(tree.c0, tree.c[0], fmt.Sprintf("C1-v%d", tree.ctr), tree.maxBlockSize)
-		tree.ctr++
-		tree.c0 = CreateBPlusTree(tree.bPlusTreeWidth)
+	if tree.cmem.Size() >= msize { // overflow
+		newTable := CreateSSTable(tree.cmem, tree.cdisk[0], fmt.Sprintf("C1-v%d", tree.versions[0]), tree.maxBlockSize, CreateBlumFilter(tree.bfSize, tree.bfNum))
+		tree.cdisk[0].(*SSTable).ClearData()
+		tree.cdisk[0] = newTable
+		tree.versions[0]++
+		tree.cmem = CreateBPlusTree(tree.bPlusTreeWidth)
 	}
-	for i := 0; i < len(tree.c)-1; i++ {
+	tree.mus[0].Unlock()
+	tree.mus[1].Unlock()
+	for i := 0; i < len(tree.cdisk)-1; i++ {
+		tree.mus[i+1].Lock()
+		tree.mus[i+2].Lock()
 		msize *= tree.r
-		if tree.c[i].Size() >= msize { // overflow
-			tree.c[i+1] = CreateSSTable(tree.c[i], tree.c[i+1], fmt.Sprintf("C%d-v%d", i+2, tree.ctr), tree.maxBlockSize)
-			tree.ctr++
+		if tree.cdisk[i].Size() >= msize { // overflow
+			newTable := CreateSSTable(tree.cdisk[i], tree.cdisk[i+1], fmt.Sprintf("C%d-v%d", i+2, tree.versions[i+1]), tree.maxBlockSize, CreateBlumFilter(tree.bfSize, tree.bfNum))
+			tree.cdisk[i+1].(*SSTable).ClearData()
+			tree.cdisk[i+1] = newTable
+			tree.versions[i+1]++
+			tree.cdisk[i].(*SSTable).ClearData()
+			tree.cdisk[i] = CreateSSTable(CreateBPlusTree(1), CreateBPlusTree(1), fmt.Sprintf("C%d-v%d(empty)", i+1, tree.versions[i]), tree.maxBlockSize, CreateBlumFilter(tree.bfSize, tree.bfNum))
 		}
+		tree.mus[i+1].Unlock()
+		tree.mus[i+2].Unlock()
 	}
+
 }
 
 func markInsert(value []byte) []byte {
@@ -126,4 +173,10 @@ func (tree *LSMTree) Insert(key string, value []byte) {
 
 func (tree *LSMTree) Delete(key string) {
 	tree.insertDelete(key, markDelete())
+}
+
+func (tree *LSMTree) ClearData() {
+	for _, comp := range tree.cdisk {
+		comp.(*SSTable).ClearData()
+	}
 }

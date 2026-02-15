@@ -2,10 +2,12 @@ package main
 
 import (
 	"encoding/binary"
+	"fmt"
 	"io"
 	"iter"
 	"log"
 	"os"
+	"sync"
 )
 
 // [datablock]keyRangeblock
@@ -18,9 +20,13 @@ type rwfile struct {
 
 	maxBlockSize int64
 	wbuffer      []byte
+
+	mu sync.Mutex
 }
 
 func (f *rwfile) Write(key string, value []byte) (bytesWritten int64, endOfBlock bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	bytesWritten = int64(16 + (len([]byte(key)) + len([]byte(value))))
 	endOfBlock = false
 
@@ -46,24 +52,25 @@ func (f *rwfile) Write(key string, value []byte) (bytesWritten int64, endOfBlock
 }
 
 func (f *rwfile) Flush() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.file.Write(f.wbuffer)
 	f.wbuffer = nil
 	f.wbuffer = make([]byte, 0)
 }
 
 func (f *rwfile) Read(from, to int64) iter.Seq2[string, []byte] {
-	buffer := make([]byte, to-from)
 	return func(yield func(string, []byte) bool) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
 		_, err := f.file.Seek(from, io.SeekStart)
 		if err != nil {
 			log.Fatal("While seek ", err)
-			return
 		}
-		//buffer := make([]byte, to-from)
+		buffer := make([]byte, to-from)
 		_, err = f.file.Read(buffer)
 		if err != nil {
 			log.Fatal("While read ", err, from, to)
-			return
 		}
 		var ptr uint64 = 0
 		for ptr < uint64(len(buffer)) {
@@ -84,23 +91,32 @@ func (f *rwfile) Read(from, to int64) iter.Seq2[string, []byte] {
 	}
 }
 
-type SSTable struct { // array of key,value blocks + key ranges block
+func (f *rwfile) DeleteFile() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.file.Close()
+	err := os.Remove(fmt.Sprintf("disk-components/%s", f.fileName))
+	if err != nil {
+		log.Fatal("Error closing file:", err)
+	}
+}
+
+type SSTable struct {
 	size      int
 	keyRanges []string
 	offsets   []int64
 
-	f  rwfile
-	bf BlumFilter
+	f  *rwfile
+	bf *BlumFilter
 }
 
-func CreateSSTable(c1, c2 component, fileName string, maxBlockSize int64) *SSTable {
-
-	file, err := os.Create(fileName)
+func CreateSSTable(c1, c2 component, fileName string, maxBlockSize int64, bf *BlumFilter) *SSTable {
+	file, err := os.Create(fmt.Sprintf("disk-components/%s", fileName))
 	if err != nil {
 		log.Fatal("Error creating file:", err)
 	}
 
-	f := rwfile{file, fileName, maxBlockSize, []byte{}}
+	f := rwfile{file, fileName, maxBlockSize, []byte{}, sync.Mutex{}}
 
 	keyRanges := []string{}
 	offsets := []int64{}
@@ -116,6 +132,7 @@ func CreateSSTable(c1, c2 component, fileName string, maxBlockSize int64) *SSTab
 	var writtenByteAll int64 = 0
 	var size int = 0
 	write := func(k string, v []byte) {
+		bf.Add([]byte(k))
 		bytesWritten, endOfBlock := f.Write(k, v)
 		if endOfBlock {
 			keyRanges = append(keyRanges, k)
@@ -133,11 +150,10 @@ func CreateSSTable(c1, c2 component, fileName string, maxBlockSize int64) *SSTab
 			write(k1, v1)
 			k1, v1, ok1 = next1()
 			k2, v2, ok2 = next2()
-		}
-		if !ok2 || k1 < k2 {
+		} else if ok1 && (!ok2 || k1 < k2) {
 			write(k1, v1)
 			k1, v1, ok1 = next1()
-		} else {
+		} else if ok2 && (!ok1 || k2 < k1) {
 			write(k2, v2)
 			k2, v2, ok2 = next2()
 		}
@@ -148,18 +164,17 @@ func CreateSSTable(c1, c2 component, fileName string, maxBlockSize int64) *SSTab
 
 	// write key range on disk
 
-	return &SSTable{size, keyRanges, offsets, f, *CreateBlumFilter(1024*1024, 1024)}
+	return &SSTable{size, keyRanges, offsets, &f, bf}
 }
 
-func (table SSTable) DeleteSSTable() {
-	table.f.file.Close()
-	err := os.Remove(table.f.fileName)
-	if err != nil {
-		log.Fatal("Error closing file:", err)
+func (table *SSTable) ClearData() {
+	table.f.DeleteFile()
+}
+
+func (table *SSTable) Find(key string) []byte {
+	if !table.bf.Check([]byte(key)) {
+		return nil
 	}
-}
-
-func (table SSTable) Find(key string) []byte {
 	var foundIndex int64 = int64(len(table.keyRanges))
 	for i, currKey := range table.keyRanges {
 		if key < currKey {
@@ -176,7 +191,7 @@ func (table SSTable) Find(key string) []byte {
 	return nil
 }
 
-func (table SSTable) FindRange(key1, key2 string) (keys []string, values [][]byte) {
+func (table *SSTable) FindRange(key1, key2 string) (keys []string, values [][]byte) {
 	var foundIndex1 int64 = int64(len(table.keyRanges))
 	for i, currKey := range table.keyRanges {
 		if key1 < currKey {
@@ -189,20 +204,19 @@ func (table SSTable) FindRange(key1, key2 string) (keys []string, values [][]byt
 	values = [][]byte{}
 	for i := foundIndex1; i < int64(len(table.offsets)-1); i++ {
 		for k, v := range table.f.Read(table.offsets[i], table.offsets[i+1]) {
-			if k >= key2 {
+			if key2 <= k {
 				return
 			}
-			if k >= key1 {
+			if key1 <= k {
 				keys = append(keys, k)
 				values = append(values, v)
 			}
 		}
 	}
-
 	return
 }
 
-func (table SSTable) All() iter.Seq2[string, []byte] {
+func (table *SSTable) All() iter.Seq2[string, []byte] {
 	return func(yield func(string, []byte) bool) {
 		for i := 0; i < len(table.offsets)-1; i++ {
 			if table.offsets[i+1]-table.offsets[i] > table.f.maxBlockSize {
@@ -218,6 +232,6 @@ func (table SSTable) All() iter.Seq2[string, []byte] {
 	}
 }
 
-func (table SSTable) Size() int {
+func (table *SSTable) Size() int {
 	return table.size
 }
